@@ -122,5 +122,39 @@ export const customerService = {
             console.error("deleteCustomer failed", e);
             throw e;
         }
+    },
+
+    getReinitializeTargets: async (router_id = '') => {
+        try {
+            const qs = router_id ? `&router_id=${encodeURIComponent(router_id)}` : '';
+            return await apiFetch(`/isp/subscribers.php?action=sync_list${qs}`);
+        } catch (e) {
+            console.error("getReinitializeTargets failed", e);
+            throw e;
+        }
+    },
+
+    reinitializeCustomer: async (id, sync_plans = true) => {
+        try {
+            return await apiFetch('/isp/subscribers.php?action=reinitialize', {
+                method: 'POST',
+                body: JSON.stringify({ id, sync_plans })
+            });
+        } catch (e) {
+            console.error("reinitializeCustomer failed", e);
+            throw e;
+        }
+    },
+
+    reinitializeCustomers: async ({ router_id = '', ids = [], sync_plans = true } = {}) => {
+        try {
+            return await apiFetch('/isp/subscribers.php?action=reinitialize', {
+                method: 'POST',
+                body: JSON.stringify({ router_id, ids, sync_plans })
+            });
+        } catch (e) {
+            console.error("reinitializeCustomers failed", e);
+            throw e;
+        }
     }
 };

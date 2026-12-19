@@ -1,7 +1,7 @@
 "use client"
 
-import React, { useState, useEffect, Suspense } from 'react'
-import { Plus, Edit3, Trash2, Layers, Activity, Search, DollarSign, Network, Users, RefreshCw } from 'lucide-react'
+import React, { useState, useEffect, useRef, Suspense } from 'react'
+import { Plus, Edit3, Trash2, Layers, Activity, Search, DollarSign, Network, Users, RefreshCw, RotateCcw, CheckCircle2, AlertCircle } from 'lucide-react'
 import { Badge } from '@/components/Badge'
 import { AdminCardSkeleton, TablePageSkeleton } from '@/components/Skeleton'
 import { planService } from '@/services/isp/plans'
@@ -23,6 +23,19 @@ function PackagesContent() {
     const [currentPackage, setCurrentPackage] = useState(null)
     const [deleteTarget, setDeleteTarget] = useState(null)
     const [isDeleting, setIsDeleting] = useState(false)
+    const [reinitRowId, setReinitRowId] = useState(null)
+    const [isReinitModalOpen, setIsReinitModalOpen] = useState(false)
+    const [reinitRouterId, setReinitRouterId] = useState('all')
+    const [reinitWorker, setReinitWorker] = useState({
+        running: false,
+        done: false,
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        results: []
+    })
+    const cancelReinitRef = useRef(false)
     const [formData, setFormData] = useState({ 
         name: '', 
         price: '', 
@@ -163,6 +176,130 @@ function PackagesContent() {
         }
     }
 
+    const handleReinitializeRow = async (p) => {
+        if (!p?.id || reinitRowId) return
+        setReinitRowId(p.id)
+        try {
+            const res = await planService.reinitializePlan(p.id)
+            if (res?.status === 'success') {
+                toast.success('Package Reinitialized', {
+                    description: `"${p.name}" synced to MikroTik with comment "Pace Plan: ${p.name}".`
+                })
+            } else {
+                toast.error('Reinitialize Failed', { description: res?.message || 'Could not sync package to MikroTik.' })
+            }
+        } catch (err) {
+            toast.error('Reinitialize Error', { description: err?.message || 'Failed to reach MikroTik API.' })
+        } finally {
+            setReinitRowId(null)
+        }
+    }
+
+    const openBulkReinitModal = () => {
+        cancelReinitRef.current = false
+        setReinitRouterId('all')
+        setReinitWorker({
+            running: false,
+            done: false,
+            total: 0,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            results: []
+        })
+        setIsReinitModalOpen(true)
+    }
+
+    const handleStartBulkReinit = async () => {
+        const targets = reinitRouterId === 'all'
+            ? packages
+            : packages.filter(p => String(p.router_id) === String(reinitRouterId))
+
+        if (targets.length === 0) {
+            toast.error('No Packages', { description: 'No packages found for the selected router.' })
+            return
+        }
+
+        cancelReinitRef.current = false
+        setReinitWorker({
+            running: true,
+            done: false,
+            total: targets.length,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            results: []
+        })
+
+        const chunkSize = 5
+        let processed = 0
+        let succeeded = 0
+        let failed = 0
+        const allResults = []
+
+        for (let i = 0; i < targets.length; i += chunkSize) {
+            if (cancelReinitRef.current) break
+            const chunk = targets.slice(i, i + chunkSize)
+            const ids = chunk.map(item => item.id)
+
+            try {
+                const res = await planService.reinitializePlans({
+                    router_id: reinitRouterId === 'all' ? '' : reinitRouterId,
+                    ids
+                })
+                const batchResults = res?.data?.results || []
+                if (batchResults.length > 0) {
+                    batchResults.forEach((r) => {
+                        if (r.ok) succeeded++
+                        else failed++
+                        allResults.push(r)
+                    })
+                } else {
+                    chunk.forEach((item) => {
+                        failed++
+                        allResults.push({
+                            id: item.id,
+                            name: item.name,
+                            router_name: item.router_name,
+                            ok: false,
+                            error: res?.message || 'Unknown error'
+                        })
+                    })
+                }
+            } catch (err) {
+                chunk.forEach((item) => {
+                    failed++
+                    allResults.push({
+                        id: item.id,
+                        name: item.name,
+                        router_name: item.router_name,
+                        ok: false,
+                        error: err?.message || 'Network/API error'
+                    })
+                })
+            }
+
+            processed += chunk.length
+            setReinitWorker({
+                running: !cancelReinitRef.current && processed < targets.length,
+                done: processed >= targets.length || cancelReinitRef.current,
+                total: targets.length,
+                processed,
+                succeeded,
+                failed,
+                results: [...allResults]
+            })
+        }
+
+        if (cancelReinitRef.current) {
+            toast.info('Worker Stopped', { description: `Reinitialized ${succeeded} of ${processed} processed packages before stopping.` })
+        } else if (failed === 0) {
+            toast.success('All Packages Reinitialized', { description: `${succeeded} package(s) synced to MikroTik with comments.` })
+        } else {
+            toast.warning('Reinitialize Completed With Errors', { description: `${succeeded} succeeded, ${failed} failed.` })
+        }
+    }
+
     const filteredPackages = packages.filter(p => 
         p.name?.toLowerCase().includes(search.toLowerCase()) ||
         p.bandwidth?.toLowerCase().includes(search.toLowerCase()) ||
@@ -231,6 +368,16 @@ function PackagesContent() {
                         label="Refresh Plans"
                         title="Refresh plans"
                     />
+                    <button
+                        type="button"
+                        onClick={openBulkReinitModal}
+                        disabled={packages.length === 0}
+                        className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-pace-purple/5 text-pace-purple border border-pace-purple/20 rounded-xl hover:bg-pace-purple/10 transition-all text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        title="Push all saved packages and comments back to MikroTik"
+                    >
+                        <RotateCcw size={14} />
+                        <span>Reinitialize to MikroTik</span>
+                    </button>
                     <button 
                         onClick={() => handleOpenModal()}
                         className="w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-2.5 bg-pace-purple text-white rounded-xl hover:bg-pace-purple/90 transition-all text-xs font-semibold shadow-sm active:scale-[0.98] cursor-pointer"
@@ -345,6 +492,15 @@ function PackagesContent() {
                                             </td>
                                             <td className="px-6 py-3 text-right">
                                                 <div className="flex justify-end items-center gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleReinitializeRow(p)}
+                                                        disabled={reinitRowId === p.id}
+                                                        className="p-1.5 text-admin-dim hover:text-emerald-600 hover:bg-emerald-500/10 rounded-lg transition-all cursor-pointer disabled:opacity-50"
+                                                        title="Reinitialize profile & comment on MikroTik"
+                                                    >
+                                                        <RotateCcw size={14} className={cn(reinitRowId === p.id && "animate-spin text-emerald-600")} />
+                                                    </button>
                                                     <button 
                                                         onClick={() => handleOpenModal(p)}
                                                         className="p-1.5 text-admin-dim hover:text-pace-purple hover:bg-pace-purple/10 rounded-lg transition-all"
@@ -469,6 +625,119 @@ function PackagesContent() {
                 cancelText="Cancel"
                 type="danger"
             />
+
+            {/* Bulk Reinitialize Packages Worker Modal */}
+            <Modal
+                isOpen={isReinitModalOpen}
+                onClose={() => !reinitWorker.running && setIsReinitModalOpen(false)}
+                title="Reinitialize Packages to MikroTik"
+                description="Recreate missing PPPoE profiles and restore QoS limits + 'Pace Plan: {name}' comments on MikroTik."
+                type="primary"
+                icon={RotateCcw}
+                maxWidth="max-w-lg"
+            >
+                <div className="space-y-4 font-figtree">
+                    <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-admin-dim uppercase tracking-wider pl-1">Target Router</label>
+                        <select
+                            value={reinitRouterId}
+                            onChange={(e) => setReinitRouterId(e.target.value)}
+                            disabled={reinitWorker.running}
+                            className="w-full px-3.5 py-2.5 bg-pace-bg-subtle border border-pace-border rounded-xl text-sm font-semibold text-admin-value outline-none focus:border-pace-purple disabled:opacity-60"
+                        >
+                            <option value="all">All Routers ({packages.length} packages)</option>
+                            {routersList.map(r => {
+                                const cnt = packages.filter(p => String(p.router_id) === String(r.id)).length
+                                return (
+                                    <option key={r.id} value={r.id}>
+                                        {r.name} ({cnt} packages)
+                                    </option>
+                                )
+                            })}
+                        </select>
+                    </div>
+
+                    {(reinitWorker.running || reinitWorker.done) && (
+                        <div className="space-y-3 rounded-xl border border-pace-border bg-pace-bg-subtle p-4">
+                            <div className="flex items-center justify-between text-xs font-semibold">
+                                <span className="text-admin-value">
+                                    Progress: {reinitWorker.processed} / {reinitWorker.total}
+                                </span>
+                                <span className="font-mono text-pace-purple">
+                                    {reinitWorker.total > 0 ? Math.round((reinitWorker.processed / reinitWorker.total) * 100) : 0}%
+                                </span>
+                            </div>
+                            <div className="w-full h-2 bg-card-bg rounded-full overflow-hidden border border-pace-border">
+                                <div
+                                    className="h-full bg-pace-purple transition-all duration-300"
+                                    style={{ width: `${reinitWorker.total > 0 ? (reinitWorker.processed / reinitWorker.total) * 100 : 0}%` }}
+                                />
+                            </div>
+                            <div className="flex items-center gap-4 text-xs font-semibold">
+                                <span className="text-emerald-600 flex items-center gap-1">
+                                    <CheckCircle2 size={13} /> Succeeded: {reinitWorker.succeeded}
+                                </span>
+                                {reinitWorker.failed > 0 && (
+                                    <span className="text-red-500 flex items-center gap-1">
+                                        <AlertCircle size={13} /> Failed: {reinitWorker.failed}
+                                    </span>
+                                )}
+                            </div>
+                            {reinitWorker.results.length > 0 && (
+                                <div className="max-h-44 overflow-y-auto divide-y divide-pace-border rounded-lg border border-pace-border bg-card-bg text-xs">
+                                    {reinitWorker.results.map((r, idx) => (
+                                        <div key={`${r.id}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-2">
+                                            <div className="min-w-0">
+                                                <p className="font-semibold text-admin-value truncate">{r.name}</p>
+                                                <p className="text-[10px] text-admin-dim truncate">{r.router_name}</p>
+                                            </div>
+                                            {r.ok ? (
+                                                <span className="text-[11px] font-semibold text-emerald-600 shrink-0 capitalize">
+                                                    {r.action || 'synced'}
+                                                </span>
+                                            ) : (
+                                                <span className="text-[11px] font-mono text-red-500 truncate max-w-[200px]" title={r.error}>
+                                                    {r.error}
+                                                </span>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+                        {reinitWorker.running ? (
+                            <button
+                                type="button"
+                                onClick={() => { cancelReinitRef.current = true }}
+                                className="w-full py-2.5 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 cursor-pointer"
+                            >
+                                Stop Worker
+                            </button>
+                        ) : (
+                            <>
+                                <button
+                                    type="button"
+                                    onClick={() => setIsReinitModalOpen(false)}
+                                    className="w-full sm:flex-1 py-2.5 rounded-xl border border-pace-border text-xs font-semibold text-admin-dim hover:bg-pace-bg-subtle cursor-pointer"
+                                >
+                                    Close
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleStartBulkReinit}
+                                    className="w-full sm:flex-[2] py-2.5 rounded-xl bg-pace-purple text-white text-xs font-semibold hover:bg-pace-purple/90 flex items-center justify-center gap-2 cursor-pointer"
+                                >
+                                    <RotateCcw size={14} />
+                                    <span>{reinitWorker.done ? 'Run Again' : 'Start Reinitialize'}</span>
+                                </button>
+                            </>
+                        )}
+                    </div>
+                </div>
+            </Modal>
         </div>
     )
 }

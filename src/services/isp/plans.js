@@ -117,5 +117,29 @@ export const planService = {
             console.error("getPlanSummary failed", e);
             return null;
         }
+    },
+
+    reinitializePlan: async (id) => {
+        try {
+            return await apiFetch('/isp/plans.php?action=reinitialize', {
+                method: 'POST',
+                body: JSON.stringify({ id })
+            });
+        } catch (e) {
+            console.error("reinitializePlan failed", e);
+            throw e;
+        }
+    },
+
+    reinitializePlans: async ({ router_id = '', ids = [] } = {}) => {
+        try {
+            return await apiFetch('/isp/plans.php?action=reinitialize', {
+                method: 'POST',
+                body: JSON.stringify({ router_id, ids })
+            });
+        } catch (e) {
+            console.error("reinitializePlans failed", e);
+            throw e;
+        }
     }
 };

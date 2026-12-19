@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useState, useEffect, useMemo, useRef, Suspense } from 'react'
-import { Plus, Search, UserPlus, Edit2, Trash2, Smartphone, Network, LifeBuoy, Wallet, RefreshCw, X, MapPin, Users, CheckCircle2, AlertCircle, ShieldCheck, User, Server, KeyRound, Lock, Coins, Loader2 } from 'lucide-react'
+import { Plus, Search, UserPlus, Edit2, Trash2, Smartphone, Network, LifeBuoy, Wallet, RefreshCw, RotateCcw, X, MapPin, Users, CheckCircle2, AlertCircle, ShieldCheck, User, Server, KeyRound, Lock, Coins, Loader2 } from 'lucide-react'
 import { Badge } from '@/components/Badge'
 import { Skeleton, CardSkeleton, TablePageSkeleton } from '@/components/Skeleton'
 import { customerService } from '@/services/isp/customers'
@@ -56,6 +56,21 @@ function CustomersContent() {
     const [currentCustomer, setCurrentCustomer] = useState(null)
     const [deleteTarget, setDeleteTarget] = useState(null)
     const [isDeleting, setIsDeleting] = useState(false)
+    const [reinitRowId, setReinitRowId] = useState(null)
+    const [isReinitModalOpen, setIsReinitModalOpen] = useState(false)
+    const [reinitRouterId, setReinitRouterId] = useState('all')
+    const [syncPlansFirst, setSyncPlansFirst] = useState(true)
+    const [reinitWorker, setReinitWorker] = useState({
+        running: false,
+        done: false,
+        stage: '',
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        results: []
+    })
+    const cancelReinitRef = useRef(false)
     const [accountLength, setAccountLength] = useState(6) // 4, 5, or 6
     const [isGeneratingAccount, setIsGeneratingAccount] = useState(false)
     const [accountCheckStatus, setAccountCheckStatus] = useState('idle') // 'idle' | 'checking' | 'available' | 'taken'
@@ -454,6 +469,170 @@ function CustomersContent() {
         }
     }
 
+    const handleReinitializeRow = async (c) => {
+        if (!c?.id || reinitRowId) return
+        setReinitRowId(c.id)
+        try {
+            const res = await customerService.reinitializeCustomer(c.id, true)
+            if (res?.status === 'success') {
+                toast.success('Subscriber Reinitialized', {
+                    description: `"${c.username}" restored to MikroTik with comment & ${c.status === 'enabled' ? 'enabled' : 'disabled'} status.`
+                })
+            } else {
+                toast.error('Reinitialize Failed', { description: res?.message || 'Could not sync subscriber to MikroTik.' })
+            }
+        } catch (err) {
+            toast.error('Reinitialize Error', { description: err?.message || 'Failed to communicate with server.' })
+        } finally {
+            setReinitRowId(null)
+        }
+    }
+
+    const openBulkReinitModal = () => {
+        cancelReinitRef.current = false
+        setReinitRouterId(filterRouter ? String(filterRouter) : 'all')
+        setSyncPlansFirst(true)
+        setReinitWorker({
+            running: false,
+            done: false,
+            stage: '',
+            total: 0,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            results: []
+        })
+        setIsReinitModalOpen(true)
+    }
+
+    const handleStartBulkReinit = async () => {
+        cancelReinitRef.current = false
+        const rParam = reinitRouterId === 'all' ? '' : reinitRouterId
+
+        setReinitWorker({
+            running: true,
+            done: false,
+            stage: syncPlansFirst ? 'Syncing PPPoE package profiles first…' : 'Fetching subscriber list…',
+            total: 0,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            results: []
+        })
+
+        try {
+            if (syncPlansFirst) {
+                try {
+                    await planService.reinitializePlans({ router_id: rParam })
+                } catch (planErr) {
+                    // Continue to subscriber sync while surfacing warning
+                    toast.warning('Package Sync Warning', { description: planErr?.message || 'Some package profiles could not sync before users.' })
+                }
+            }
+
+            if (cancelReinitRef.current) {
+                setReinitWorker(prev => ({ ...prev, running: false, done: true, stage: 'Stopped' }))
+                return
+            }
+
+            setReinitWorker(prev => ({ ...prev, stage: 'Loading subscribers for MikroTik reinitialize…' }))
+            const listRes = await customerService.getReinitializeTargets(rParam)
+            const targets = listRes?.data?.targets || []
+
+            if (targets.length === 0) {
+                toast.info('No Subscribers Found', { description: 'No matching PPPoE subscribers for the selected router.' })
+                setReinitWorker(prev => ({ ...prev, running: false, done: true, stage: 'No subscribers found' }))
+                return
+            }
+
+            setReinitWorker({
+                running: true,
+                done: false,
+                stage: 'Restoring PPPoE secrets & comments on MikroTik…',
+                total: targets.length,
+                processed: 0,
+                succeeded: 0,
+                failed: 0,
+                results: []
+            })
+
+            const chunkSize = 5
+            let processed = 0
+            let succeeded = 0
+            let failed = 0
+            const allResults = []
+
+            for (let i = 0; i < targets.length; i += chunkSize) {
+                if (cancelReinitRef.current) break
+                const chunk = targets.slice(i, i + chunkSize)
+                const ids = chunk.map(item => item.id)
+
+                try {
+                    const res = await customerService.reinitializeCustomers({
+                        router_id: rParam,
+                        ids,
+                        sync_plans: !syncPlansFirst
+                    })
+                    const batchResults = res?.data?.results || []
+                    if (batchResults.length > 0) {
+                        batchResults.forEach((r) => {
+                            if (r.ok) succeeded++
+                            else failed++
+                            allResults.push(r)
+                        })
+                    } else {
+                        chunk.forEach((item) => {
+                            failed++
+                            allResults.push({
+                                id: item.id,
+                                username: item.username,
+                                name: item.name,
+                                router_name: item.router_name,
+                                ok: false,
+                                error: res?.message || 'Unknown error'
+                            })
+                        })
+                    }
+                } catch (err) {
+                    chunk.forEach((item) => {
+                        failed++
+                        allResults.push({
+                            id: item.id,
+                            username: item.username,
+                            name: item.name,
+                            router_name: item.router_name,
+                            ok: false,
+                            error: err?.message || 'Network/API error'
+                        })
+                    })
+                }
+
+                processed += chunk.length
+                setReinitWorker({
+                    running: !cancelReinitRef.current && processed < targets.length,
+                    done: processed >= targets.length || cancelReinitRef.current,
+                    stage: processed >= targets.length ? 'Completed' : `Restoring users (${processed}/${targets.length})…`,
+                    total: targets.length,
+                    processed,
+                    succeeded,
+                    failed,
+                    results: [...allResults]
+                })
+            }
+
+            if (cancelReinitRef.current) {
+                toast.info('Worker Stopped', { description: `Reinitialized ${succeeded} of ${processed} processed subscribers.` })
+            } else if (failed === 0) {
+                toast.success('All Users Reinitialized', { description: `${succeeded} subscriber(s) restored to MikroTik with exact comments.` })
+            } else {
+                toast.warning('Worker Finished With Errors', { description: `${succeeded} succeeded, ${failed} failed.` })
+            }
+        } catch (err) {
+            toast.error('Worker Failed', { description: err?.message || 'Failed to run subscriber reinitialize worker.' })
+            setReinitWorker(prev => ({ ...prev, running: false, done: true, stage: 'Failed' }))
+        }
+    }
+
     // Deep link status filter support (?status=active / ?status=suspended)
     useEffect(() => {
         if (typeof window !== 'undefined') {
@@ -494,6 +673,15 @@ function CustomersContent() {
                         label="Refresh List"
                         title="Refresh subscribers"
                     />
+                    <button
+                        type="button"
+                        onClick={openBulkReinitModal}
+                        className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-pace-purple/5 text-pace-purple border border-pace-purple/20 rounded-xl hover:bg-pace-purple/10 transition-all text-xs font-semibold cursor-pointer"
+                        title="Run worker to restore all PPPoE users and comments to MikroTik"
+                    >
+                        <RotateCcw size={14} />
+                        <span>Reinitialize Users</span>
+                    </button>
                     <button 
                         onClick={() => handleOpenModal()}
                         className="w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-2.5 bg-pace-purple text-white rounded-xl text-xs font-semibold hover:bg-pace-purple/90 shadow-sm transition-all active:scale-[0.98] cursor-pointer"
@@ -786,6 +974,15 @@ function CustomersContent() {
                                             {/* Actions */}
                                             <td className="px-6 py-3.5 text-right">
                                                 <div className="flex items-center justify-end gap-1">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleReinitializeRow(c)}
+                                                        disabled={reinitRowId === c.id}
+                                                        className="p-1.5 text-admin-dim hover:text-emerald-600 hover:bg-emerald-500/10 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                                        title="Reinitialize secret & comment to MikroTik"
+                                                    >
+                                                        <RotateCcw size={14} className={cn(reinitRowId === c.id && "animate-spin text-emerald-600")} />
+                                                    </button>
                                                     <button 
                                                         onClick={() => router.push(`/dashboard/tickets?customer=${encodeURIComponent(fullName)}`)}
                                                         className="p-1.5 text-admin-dim hover:text-pace-purple hover:bg-pace-purple/10 rounded-lg transition-colors cursor-pointer"
@@ -1216,6 +1413,127 @@ function CustomersContent() {
                 itemName={deleteTarget ? `${deleteTarget.name || deleteTarget.username} (${deleteTarget.account_number || deleteTarget.username})` : null}
                 confirmText="Delete Subscriber"
             />
+
+            {/* Bulk Reinitialize Users Worker Modal */}
+            <Modal
+                isOpen={isReinitModalOpen}
+                onClose={() => !reinitWorker.running && setIsReinitModalOpen(false)}
+                title="Reinitialize Users to MikroTik"
+                description="Worker restores PPPoE secrets, passwords, profiles, disabled status, and exact 'Account | Name | Phone' comments from the database."
+                type="primary"
+                icon={RotateCcw}
+                maxWidth="max-w-lg"
+            >
+                <div className="space-y-4 font-figtree">
+                    <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-admin-dim uppercase tracking-wider pl-1">Target Router</label>
+                        <select
+                            value={reinitRouterId}
+                            onChange={(e) => setReinitRouterId(e.target.value)}
+                            disabled={reinitWorker.running}
+                            className="w-full px-3.5 py-2.5 bg-pace-bg-subtle border border-pace-border rounded-xl text-sm font-semibold text-admin-value outline-none focus:border-pace-purple disabled:opacity-60"
+                        >
+                            <option value="all">All Routers</option>
+                            {routersList.map(r => (
+                                <option key={r.id} value={r.id}>{r.name}</option>
+                            ))}
+                        </select>
+                    </div>
+
+                    <label className="flex items-center gap-2.5 rounded-xl border border-pace-border bg-pace-bg-subtle px-3.5 py-2.5 text-xs font-medium text-admin-value cursor-pointer">
+                        <input
+                            type="checkbox"
+                            checked={syncPlansFirst}
+                            onChange={(e) => setSyncPlansFirst(e.target.checked)}
+                            disabled={reinitWorker.running}
+                            className="w-4 h-4 accent-pace-purple rounded cursor-pointer"
+                        />
+                        <span>Sync PPPoE package profiles first before creating user secrets</span>
+                    </label>
+
+                    {(reinitWorker.running || reinitWorker.done) && (
+                        <div className="space-y-3 rounded-xl border border-pace-border bg-pace-bg-subtle p-4">
+                            <div className="flex items-center justify-between text-xs font-semibold">
+                                <span className="text-admin-value truncate">{reinitWorker.stage}</span>
+                                <span className="font-mono text-pace-purple shrink-0">
+                                    {reinitWorker.total > 0 ? `${reinitWorker.processed}/${reinitWorker.total}` : ''}
+                                </span>
+                            </div>
+                            {reinitWorker.total > 0 && (
+                                <div className="w-full h-2 bg-card-bg rounded-full overflow-hidden border border-pace-border">
+                                    <div
+                                        className="h-full bg-pace-purple transition-all duration-300"
+                                        style={{ width: `${(reinitWorker.processed / reinitWorker.total) * 100}%` }}
+                                    />
+                                </div>
+                            )}
+                            <div className="flex items-center gap-4 text-xs font-semibold">
+                                <span className="text-emerald-600 flex items-center gap-1">
+                                    <CheckCircle2 size={13} /> Succeeded: {reinitWorker.succeeded}
+                                </span>
+                                {reinitWorker.failed > 0 && (
+                                    <span className="text-red-500 flex items-center gap-1">
+                                        <AlertCircle size={13} /> Failed: {reinitWorker.failed}
+                                    </span>
+                                )}
+                            </div>
+                            {reinitWorker.results.length > 0 && (
+                                <div className="max-h-48 overflow-y-auto divide-y divide-pace-border rounded-lg border border-pace-border bg-card-bg text-xs">
+                                    {reinitWorker.results.map((r, idx) => (
+                                        <div key={`${r.id}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-2">
+                                            <div className="min-w-0">
+                                                <p className="font-mono font-semibold text-pace-purple truncate">{r.username}</p>
+                                                <p className="text-[10px] text-admin-dim truncate">
+                                                    {r.name || '-'} • {r.router_name || '-'}
+                                                </p>
+                                            </div>
+                                            {r.ok ? (
+                                                <span className="text-[11px] font-semibold text-emerald-600 shrink-0 capitalize">
+                                                    {r.action || 'synced'}
+                                                </span>
+                                            ) : (
+                                                <span className="text-[11px] font-mono text-red-500 truncate max-w-[200px]" title={r.error}>
+                                                    {r.error}
+                                                </span>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+                        {reinitWorker.running ? (
+                            <button
+                                type="button"
+                                onClick={() => { cancelReinitRef.current = true }}
+                                className="w-full py-2.5 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 cursor-pointer"
+                            >
+                                Stop Worker
+                            </button>
+                        ) : (
+                            <>
+                                <button
+                                    type="button"
+                                    onClick={() => setIsReinitModalOpen(false)}
+                                    className="w-full sm:flex-1 py-2.5 rounded-xl border border-pace-border text-xs font-semibold text-admin-dim hover:bg-pace-bg-subtle cursor-pointer"
+                                >
+                                    Close
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleStartBulkReinit}
+                                    className="w-full sm:flex-[2] py-2.5 rounded-xl bg-pace-purple text-white text-xs font-semibold hover:bg-pace-purple/90 flex items-center justify-center gap-2 cursor-pointer"
+                                >
+                                    <RotateCcw size={14} />
+                                    <span>{reinitWorker.done ? 'Run Again' : 'Start Reinitialize Worker'}</span>
+                                </button>
+                            </>
+                        )}
+                    </div>
+                </div>
+            </Modal>
         </div>
     )
 }
